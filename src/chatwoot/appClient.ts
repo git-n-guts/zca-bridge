@@ -2,6 +2,7 @@ import { request } from "undici";
 import type { Attachment } from "./client.js";
 import { buildMultipart } from "./multipart.js";
 import { CHATWOOT_TIMEOUTS } from "./client.js";
+import { ChatwootHttpError } from "./errors.js";
 
 export class ChatwootAppClient {
   constructor(
@@ -24,7 +25,7 @@ export class ChatwootAppClient {
       headers: { "content-type": "application/json", api_access_token: this.accessToken as string },
       body: JSON.stringify(payload),
     });
-    if (res.statusCode >= 400) { res.body.dump(); throw new Error(`postPrivateNote failed: ${res.statusCode}`); }
+    if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("application", res.statusCode, `postPrivateNote failed: ${res.statusCode}`); }
     res.body.dump();
   }
 
@@ -66,7 +67,7 @@ export class ChatwootAppClient {
       ...CHATWOOT_TIMEOUTS, method: "DELETE",
       headers: { api_access_token: this.accessToken as string },
     });
-    if (res.statusCode >= 400) { res.body.dump(); throw new Error(`deleteMessage failed: ${res.statusCode}`); }
+    if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("application", res.statusCode, `deleteMessage failed: ${res.statusCode}`); }
     res.body.dump();
   }
 
@@ -93,7 +94,7 @@ export class ChatwootAppClient {
         headers: { "content-type": contentType, "content-length": String(body.length), api_access_token: token },
         body,
       });
-      if (res.statusCode >= 400) { res.body.dump(); throw new Error(`postMessage(attachment) failed: ${res.statusCode}`); }
+      if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("application", res.statusCode, `postMessage(attachment) failed: ${res.statusCode}`); }
       return (await res.body.json()) as { id: number };
     }
 
@@ -104,7 +105,7 @@ export class ChatwootAppClient {
       headers: { "content-type": "application/json", api_access_token: token },
       body: JSON.stringify(payload),
     });
-    if (res.statusCode >= 400) { res.body.dump(); throw new Error(`postMessage failed: ${res.statusCode}`); }
+    if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("application", res.statusCode, `postMessage failed: ${res.statusCode}`); }
     return (await res.body.json()) as { id: number };
   }
 }

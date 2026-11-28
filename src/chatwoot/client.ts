@@ -1,5 +1,6 @@
 import { request } from "undici";
 import { buildMultipart } from "./multipart.js";
+import { ChatwootHttpError } from "./errors.js";
 
 export interface CreateContactInput {
   sourceId: string;
@@ -89,7 +90,7 @@ export class ChatwootClient {
       `${this.inboxPath(identifier)}/contacts/${sourceId}/conversations`,
       { ...CHATWOOT_TIMEOUTS, method: "POST", headers: { "content-type": "application/json" }, body: "{}" }
     );
-    if (res.statusCode >= 400) { res.body.dump(); throw new Error(`createConversation failed: ${res.statusCode}`); }
+    if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("public_inbox", res.statusCode, `createConversation failed: ${res.statusCode}`); }
     return (await res.body.json()) as { id: number };
   }
 
@@ -111,7 +112,7 @@ export class ChatwootClient {
         headers: { "content-type": contentType, "content-length": String(body.length) },
         body,
       });
-      if (res.statusCode >= 400) { res.body.dump(); throw new Error(`createMessage(attachment) failed: ${res.statusCode}`); }
+      if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("public_inbox", res.statusCode, `createMessage(attachment) failed: ${res.statusCode}`); }
       return (await res.body.json()) as { id: number };
     }
 
@@ -120,7 +121,7 @@ export class ChatwootClient {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: input.content }),
     });
-    if (res.statusCode >= 400) { res.body.dump(); throw new Error(`createMessage failed: ${res.statusCode}`); }
+    if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("public_inbox", res.statusCode, `createMessage failed: ${res.statusCode}`); }
     return (await res.body.json()) as { id: number };
   }
 }

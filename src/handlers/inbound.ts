@@ -1,5 +1,6 @@
 import { request } from "undici";
 import { ChatwootClient, Attachment } from "../chatwoot/client.js";
+import { isApplicationApiNotFound, isConversationGoneError } from "../chatwoot/errors.js";
 import type { AppClientFor } from "../chatwoot/appClientFactory.js";
 import { MappingRepo } from "../store/mappingRepo.js";
 import { ConversationRepo } from "../store/conversationRepo.js";
@@ -76,11 +77,18 @@ function contentTypeFor(mediaType: MediaKind, filename: string, downloaded: stri
 // A real attachment that fails to download must NOT be silently dropped: that loses the
 // media while marking the job done. Throwing lets the durable queue retry (transient
 // CDN/network failures then succeed on a later attempt).
-/** True when a Chatwoot call failed because the target conversation no longer exists (HTTP 404). */
+// A stale conversation id is only recoverable when the PUBLIC INBOX api reports it gone. An
+// Application API 404 means "this account does not see this conversation" (wrong account id,
+// revoked token) — recreating there turns one undeliverable message into a pile of empty
+// conversations, one per retry, all under the same contact.
 function isConversationGone(err: unknown): boolean {
-  const m = err instanceof Error ? err.message : String(err);
-  return /failed[^0-9]*404/.test(m);
+  return isConversationGoneError(err);
 }
+
+// Hard ceiling on how many conversations the bridge may create for one thread per window, so no
+// future bug can mass-produce duplicates in a customer's inbox.
+const RECREATE_WINDOW_MS = 60 * 60 * 1000;
+const RECREATE_MAX_PER_WINDOW = 3;
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -117,6 +125,26 @@ export class InboundHandler {
   private locks = new Map<string, Promise<unknown>>(); // per source_id serialization
   private enrichedOa = new Set<string>(); // OA contacts already backfilled this process run
   private reenrichedGroups = new Set<string>(); // group contacts already re-enriched this process run
+  private recreateWindows = new Map<string, { start: number; count: number }>(); // identifier:sourceId → budget
+
+  /** Take one recreate slot for this thread; false once the hourly ceiling is hit. */
+  private claimRecreate(key: string, accountId: number, sourceId: string): boolean {
+    const now = Date.now();
+    const w = this.recreateWindows.get(key);
+    if (!w || now - w.start > RECREATE_WINDOW_MS) {
+      this.recreateWindows.set(key, { start: now, count: 1 });
+      return true;
+    }
+    if (w.count >= RECREATE_MAX_PER_WINDOW) {
+      this.log.error(
+        { event: "conversation_recreate_budget_exhausted", accountId, sourceId, recreated: w.count },
+        "refusing to recreate another Chatwoot conversation for this thread; check the cached conversation id and account config",
+      );
+      return false;
+    }
+    w.count += 1;
+    return true;
+  }
 
   constructor(
     private chatwoot: ChatwootClient,
@@ -160,6 +188,7 @@ export class InboundHandler {
         return await this.chatwoot.createMessage(identifier, sourceId, cid, built);
       } catch (err) {
         if (!isConversationGone(err)) throw err;
+        if (!this.claimRecreate(`${identifier}:${sourceId}`, accountId, sourceId)) throw err;
         this.log.warn({ event: "conversation_recreated", accountId, sourceId, staleId: cid, err: errorMessage(err) }, "chatwoot conversation gone; recreating");
         await this.conversations.clear(accountId, sourceId);
         const conv = await this.chatwoot.createConversation(identifier, sourceId);
@@ -177,7 +206,15 @@ export class InboundHandler {
         // conversation cannot fix that. Deliver via the public inbox path instead so the message
         // still lands (only native-reply threading is lost), without entering a recreate loop.
         // (The public path may still recreate once if that conversation is genuinely gone.)
-        this.log.warn({ event: "app_api_reply_fallback", accountId, sourceId, err: errorMessage(err) }, "application API reply failed; relaying without reply threading");
+        this.log.warn(
+          {
+            event: "app_api_reply_fallback", accountId, sourceId, err: errorMessage(err),
+            ...(isApplicationApiNotFound(err)
+              ? { hint: "application API 404: check that zalo_accounts.chatwoot_account_id is the ACCOUNT id (not the inbox id) and the token can access it" }
+              : {}),
+          },
+          "application API reply failed; relaying without reply threading",
+        );
         created = await postPublicWithRecreate(conversationId);
       }
     } else {
@@ -211,7 +248,19 @@ export class InboundHandler {
     } catch (err) {
       // Same recovery as the public-inbox path: the cached conversation was deleted in Chatwoot.
       // Clear the stale mapping, create a fresh conversation, and retry once.
-      if (!isConversationGone(err)) throw err;
+      // Only a public-inbox 404 means the cached conversation is dead. An Application API 404 is a
+      // config error (account/token): recreating would not fix it, it would just spam empty
+      // conversations once per retry — so fail the job and leave the cache untouched.
+      if (!isConversationGone(err)) {
+        if (isApplicationApiNotFound(err)) {
+          this.log.error(
+            { event: "app_api_account_mismatch", accountId, sourceId, conversationId },
+            "application API cannot see this conversation; check zalo_accounts.chatwoot_account_id (ACCOUNT id, not inbox id) and the access token",
+          );
+        }
+        throw err;
+      }
+      if (!this.claimRecreate(`${identifier}:${sourceId}`, accountId, sourceId)) throw err;
       this.log.warn({ event: "conversation_recreated", accountId, sourceId, staleId: conversationId, err: errorMessage(err) }, "chatwoot conversation gone; recreating (self)");
       await this.conversations.clear(accountId, sourceId);
       const conv = await this.chatwoot.createConversation(identifier, sourceId);

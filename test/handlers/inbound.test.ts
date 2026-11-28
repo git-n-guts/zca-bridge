@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { MockAgent, setGlobalDispatcher, getGlobalDispatcher } from "undici";
 import { InboundHandler } from "../../src/handlers/inbound.js";
+import { ChatwootHttpError } from "../../src/chatwoot/errors.js";
 import { ZaloThreadKind, IncomingMessage } from "../../src/zalo/types.js";
 import type { ClassifiedMessage } from "../../src/zalo/classify.js";
 import type { MediaArchive } from "../../src/media/archive.js";
@@ -69,27 +70,58 @@ describe("InboundHandler", () => {
     expect(d.mapping.recordIfNew).toHaveBeenCalledWith(expect.objectContaining({ direction: "out", chatwootMessageId: 2001 }));
   });
 
-  it("recreates the conversation and retries a self-message when the cached conversation is gone (404)", async () => {
+  it("recreates the conversation and retries when the PUBLIC inbox API reports it gone (404)", async () => {
     const d = deps();
     d.chatwoot.getContact = vi.fn(async () => ({ sourceId: "user:84900" }));
     // Pre-seed the cache with a stale conversation id, as if it were created earlier and then
     // deleted from Chatwoot directly (the bridge never proactively re-validates its cache).
     await d.conversations.saveChatwootId(1, "user:84900", 42);
     d.chatwoot.createConversation = vi.fn(async () => ({ id: 99 }));
-    d.appClient.createOutgoingMessage = vi.fn()
-      .mockRejectedValueOnce(new Error("postMessage failed: 404"))
+    d.chatwoot.createMessage = vi.fn()
+      .mockRejectedValueOnce(new ChatwootHttpError("public_inbox", 404, "createMessage failed: 404"))
       .mockResolvedValueOnce({ id: 3001 });
 
-    await make(d).handle(1, "ident-1", {
-      ...baseMsg, isSelf: true, text: "tin nhan tu app", classified: { kind: "text", text: "tin nhan tu app" },
-    });
+    await make(d).handle(1, "ident-1", baseMsg);
 
     expect(d.conversations.clear).toHaveBeenCalledWith(1, "user:84900");
     expect(d.chatwoot.createConversation).toHaveBeenCalledWith("ident-1", "user:84900");
-    expect(d.appClient.createOutgoingMessage).toHaveBeenNthCalledWith(
-      2, 99, expect.stringContaining("tin nhan tu app"), undefined, { inReplyTo: undefined },
-    );
-    expect(d.mapping.recordIfNew).toHaveBeenCalledWith(expect.objectContaining({ direction: "out", chatwootMessageId: 3001 }));
+    expect(d.chatwoot.createMessage).toHaveBeenCalledTimes(2);
+    expect(d.mapping.recordIfNew).toHaveBeenCalledWith(expect.objectContaining({ chatwootMessageId: 3001 }));
+  });
+
+  it("does NOT recreate on an Application API 404 (config error, not a dead conversation)", async () => {
+    const d = deps();
+    d.chatwoot.getContact = vi.fn(async () => ({ sourceId: "user:84900" }));
+    await d.conversations.saveChatwootId(1, "user:84900", 42);
+    // Regression: a wrong chatwoot_account_id made every app-API call 404 and each retry created a
+    // new conversation, leaving 25 empty threads under one contact.
+    d.appClient.createOutgoingMessage = vi.fn()
+      .mockRejectedValue(new ChatwootHttpError("application", 404, "postMessage failed: 404"));
+
+    await expect(make(d).handle(1, "ident-1", {
+      ...baseMsg, isSelf: true, text: "tin nhan tu app", classified: { kind: "text", text: "tin nhan tu app" },
+    })).rejects.toThrow(/postMessage failed: 404/);
+
+    expect(d.conversations.clear).not.toHaveBeenCalled();
+    expect(d.chatwoot.createConversation).not.toHaveBeenCalled();
+  });
+
+  it("caps conversation recreation at 3 per thread per hour", async () => {
+    const d = deps();
+    d.chatwoot.getContact = vi.fn(async () => ({ sourceId: "user:84900" }));
+    await d.conversations.saveChatwootId(1, "user:84900", 42);
+    d.chatwoot.createMessage = vi.fn(async () => {
+      throw new ChatwootHttpError("public_inbox", 404, "createMessage failed: 404");
+    });
+    let n = 0;
+    d.chatwoot.createConversation = vi.fn(async () => ({ id: 100 + ++n }));
+
+    const h = make(d);
+    for (let i = 0; i < 5; i++) {
+      await expect(h.handle(1, "ident-1", { ...baseMsg, msgId: `cap${i}` })).rejects.toThrow(/404/);
+    }
+    // 3 recreates allowed, then the budget refuses further ones instead of spamming the inbox.
+    expect(d.chatwoot.createConversation).toHaveBeenCalledTimes(3);
   });
 
   it("skips a self message that is an echo of a Chatwoot-originated send", async () => {
