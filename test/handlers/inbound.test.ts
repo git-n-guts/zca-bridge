@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { MockAgent, setGlobalDispatcher, getGlobalDispatcher } from "undici";
 import { InboundHandler } from "../../src/handlers/inbound.js";
+import { ChatwootHttpError } from "../../src/chatwoot/errors.js";
 import { ZaloThreadKind, IncomingMessage } from "../../src/zalo/types.js";
 import type { ClassifiedMessage } from "../../src/zalo/classify.js";
 import type { MediaArchive } from "../../src/media/archive.js";
@@ -25,6 +26,7 @@ function deps() {
   const conversations = {
     getChatwootId: vi.fn(async (accId: number, sid: string) => store.get(`${accId}:${sid}`) ?? null),
     saveChatwootId: vi.fn(async (accId: number, sid: string, id: number) => { if (!store.has(`${accId}:${sid}`)) store.set(`${accId}:${sid}`, id); }),
+    clear: vi.fn(async (accId: number, sid: string) => { store.delete(`${accId}:${sid}`); }),
   };
   const enrich = vi.fn(async () => {});
   const archive = {
@@ -39,7 +41,7 @@ const CAP = 40 * 1024 * 1024;
 
 function make(d: ReturnType<typeof deps>, cap = CAP) {
   return new InboundHandler(
-    d.chatwoot as any, d.mapping as any, d.conversations as any, d.enrich, d.appClient as any, d.archive, cap,
+    d.chatwoot as any, d.mapping as any, d.conversations as any, d.enrich, (async () => d.appClient) as any, d.archive, cap,
   );
 }
 
@@ -66,6 +68,60 @@ describe("InboundHandler", () => {
     expect(d.chatwoot.createMessage).not.toHaveBeenCalled();
     expect(d.appClient.createOutgoingMessage).toHaveBeenCalledWith(42, "📱 từ app Zalo\ntra loi tu app", undefined, { inReplyTo: undefined });
     expect(d.mapping.recordIfNew).toHaveBeenCalledWith(expect.objectContaining({ direction: "out", chatwootMessageId: 2001 }));
+  });
+
+  it("recreates the conversation and retries when the PUBLIC inbox API reports it gone (404)", async () => {
+    const d = deps();
+    d.chatwoot.getContact = vi.fn(async () => ({ sourceId: "user:84900" }));
+    // Pre-seed the cache with a stale conversation id, as if it were created earlier and then
+    // deleted from Chatwoot directly (the bridge never proactively re-validates its cache).
+    await d.conversations.saveChatwootId(1, "user:84900", 42);
+    d.chatwoot.createConversation = vi.fn(async () => ({ id: 99 }));
+    d.chatwoot.createMessage = vi.fn()
+      .mockRejectedValueOnce(new ChatwootHttpError("public_inbox", 404, "createMessage failed: 404"))
+      .mockResolvedValueOnce({ id: 3001 });
+
+    await make(d).handle(1, "ident-1", baseMsg);
+
+    expect(d.conversations.clear).toHaveBeenCalledWith(1, "user:84900");
+    expect(d.chatwoot.createConversation).toHaveBeenCalledWith("ident-1", "user:84900");
+    expect(d.chatwoot.createMessage).toHaveBeenCalledTimes(2);
+    expect(d.mapping.recordIfNew).toHaveBeenCalledWith(expect.objectContaining({ chatwootMessageId: 3001 }));
+  });
+
+  it("does NOT recreate on an Application API 404 (config error, not a dead conversation)", async () => {
+    const d = deps();
+    d.chatwoot.getContact = vi.fn(async () => ({ sourceId: "user:84900" }));
+    await d.conversations.saveChatwootId(1, "user:84900", 42);
+    // Regression: a wrong chatwoot_account_id made every app-API call 404 and each retry created a
+    // new conversation, leaving 25 empty threads under one contact.
+    d.appClient.createOutgoingMessage = vi.fn()
+      .mockRejectedValue(new ChatwootHttpError("application", 404, "postMessage failed: 404"));
+
+    await expect(make(d).handle(1, "ident-1", {
+      ...baseMsg, isSelf: true, text: "tin nhan tu app", classified: { kind: "text", text: "tin nhan tu app" },
+    })).rejects.toThrow(/postMessage failed: 404/);
+
+    expect(d.conversations.clear).not.toHaveBeenCalled();
+    expect(d.chatwoot.createConversation).not.toHaveBeenCalled();
+  });
+
+  it("caps conversation recreation at 3 per thread per hour", async () => {
+    const d = deps();
+    d.chatwoot.getContact = vi.fn(async () => ({ sourceId: "user:84900" }));
+    await d.conversations.saveChatwootId(1, "user:84900", 42);
+    d.chatwoot.createMessage = vi.fn(async () => {
+      throw new ChatwootHttpError("public_inbox", 404, "createMessage failed: 404");
+    });
+    let n = 0;
+    d.chatwoot.createConversation = vi.fn(async () => ({ id: 100 + ++n }));
+
+    const h = make(d);
+    for (let i = 0; i < 5; i++) {
+      await expect(h.handle(1, "ident-1", { ...baseMsg, msgId: `cap${i}` })).rejects.toThrow(/404/);
+    }
+    // 3 recreates allowed, then the budget refuses further ones instead of spamming the inbox.
+    expect(d.chatwoot.createConversation).toHaveBeenCalledTimes(3);
   });
 
   it("skips a self message that is an echo of a Chatwoot-originated send", async () => {
@@ -121,16 +177,19 @@ describe("InboundHandler", () => {
     }
   });
 
-  it("throws (so the queue retries) when a real attachment fails to download", async () => {
+  it("relays the caption with a placeholder (no attachment) when the media download fails", async () => {
     const prev = getGlobalDispatcher();
     const mock = new MockAgent(); mock.disableNetConnect(); setGlobalDispatcher(mock);
     mock.get("https://cdn.zalo.test").intercept({ path: "/img.jpg", method: "GET" }).reply(500, "");
     try {
       const d = deps();
-      const classified: ClassifiedMessage = { kind: "media", mediaType: "image", href: "https://cdn.zalo.test/img.jpg", filename: "img.jpg", caption: "" };
-      await expect(make(d).handle(1, "ident-1", { ...baseMsg, text: "", classified }))
-        .rejects.toThrow(/attachment download failed/);
-      expect(d.chatwoot.createMessage).not.toHaveBeenCalled();
+      const classified: ClassifiedMessage = { kind: "media", mediaType: "image", href: "https://cdn.zalo.test/img.jpg", filename: "img.jpg", caption: "xem ảnh" };
+      // An expired/failed Zalo CDN link must not jam the queue with retries: the text still gets through.
+      await make(d).handle(1, "ident-1", { ...baseMsg, text: "", classified });
+      const call = d.chatwoot.createMessage.mock.calls[0][3];
+      expect(call.attachments).toBeUndefined();
+      expect(call.content).toContain("xem ảnh");
+      expect(call.content).toContain("không tải được");
     } finally {
       await mock.close(); setGlobalDispatcher(prev);
     }

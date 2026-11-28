@@ -20,6 +20,8 @@ export interface AppConfig {
   mediaArchiveRoot: string;   // local directory for the durable media archive
   mediaTokenTtlDays: number;  // 0 = links never expire
   maxAttachmentBytes: number; // Chatwoot upload cap; larger media → archive + link
+  inboundConcurrency: number; // parallel inbound workers (outbound always has its own dedicated worker)
+  jobRetentionDays: number;   // finished jobs older than this are purged; 0 = keep forever
   oa?: OaConfig;              // Optional OA (Official Account) integration config
 }
 
@@ -48,13 +50,18 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     credentialsKey: Buffer.from(keyHex, "hex"),
     port: Number(env.PORT ?? "4000"),
     publicBaseUrl: (env.PUBLIC_BASE_URL ?? `http://localhost:${env.PORT ?? "4000"}`).replace(/\/$/, ""),
-    chatwootApiAccessToken: env.CHATWOOT_API_ACCESS_TOKEN ?? null,
-    chatwootAccountId: env.CHATWOOT_ACCOUNT_ID ? Number(env.CHATWOOT_ACCOUNT_ID) : null,
+    // Token & account id are operator-managed via Admin → Cấu hình and stored in the
+    // settings DB (merged in resolveSettings). They are intentionally NOT read from env,
+    // so the operator manages them in one place.
+    chatwootApiAccessToken: null,
+    chatwootAccountId: null,
     webhookSecret: env.WEBHOOK_SECRET ?? null,
     chatwootWebhookBase: (env.CHATWOOT_WEBHOOK_BASE ?? "http://zca-bridge:4000").replace(/\/$/, ""),
     mediaArchiveRoot: env.MEDIA_ARCHIVE_ROOT ?? "/archive",
     mediaTokenTtlDays: Number(env.MEDIA_TOKEN_TTL_DAYS ?? "0"),
     maxAttachmentBytes: Number(env.CHATWOOT_MAX_ATTACHMENT_MB ?? "40") * 1024 * 1024,
+    inboundConcurrency: Math.max(1, Number(env.INBOUND_CONCURRENCY ?? "4") || 1),
+    jobRetentionDays: Math.max(0, Number(env.JOB_RETENTION_DAYS ?? "30") || 0),
     oa,
   };
 }

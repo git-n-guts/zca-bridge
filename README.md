@@ -47,7 +47,9 @@ Kênh **Zalo Official Account (OA)** dùng API chính thức của Zalo nên kh�
 - Hỗ trợ Zalo OA OAuth, webhook, gửi ảnh/file, nén ảnh OA quá lớn trước khi upload, backfill khi khởi động.
 - Tự động kết nối lại tài khoản cá nhân khi rớt phiên, với backoff lũy thừa (5s → 5 phút). Nếu phiên hết hạn thật, tài khoản chuyển sang trạng thái cần quét QR lại.
 - Quản lý proxy riêng cho từng tài khoản cá nhân (HTTP, HTTPS, SOCKS5, có thể kèm user/mật khẩu) để tách IP đầu ra cho mỗi tài khoản.
-- Admin dashboard tại `/admin/` để tạo tài khoản admin, cấu hình Chatwoot/OA, thêm inbox, quản lý proxy, quét QR và xem log.
+- Cảnh báo vận hành qua Telegram và/hoặc webhook khi tài khoản cá nhân mất đăng nhập, kẹt reconnecting quá ngưỡng hoặc job rơi vào dead-letter, có cooldown chống spam.
+- Đặt Chatwoot account id riêng cho từng tài khoản Zalo, ghi đè account id mặc định khi tự tạo inbox.
+- Admin dashboard tại `/admin/` để tạo tài khoản admin, cấu hình Chatwoot/OA, cấu hình cảnh báo, thêm inbox, quản lý proxy, quét QR, xem/export log và ẩn cảnh báo đã xử lý.
 
 ## Ảnh giao diện
 
@@ -58,9 +60,9 @@ trên `http://localhost:4100/admin/` với dữ liệu preview và không chứa
 | --- | --- |
 | <img src="assets/images/admin-preview/first-run-setup.png" alt="Màn hình tạo tài khoản admin lần đầu" width="420"> | <img src="assets/images/admin-preview/dashboard-desktop.png" alt="Dashboard quản lý tài khoản Zalo" width="420"> |
 
-| Cấu hình | Logs | Mobile |
-| --- | --- | --- |
-| <img src="assets/images/admin-preview/settings-desktop.png" alt="Màn hình cấu hình Chatwoot, Zalo OA và webhook URL" width="300"> | <img src="assets/images/admin-preview/logs-desktop.png" alt="Màn hình nhật ký vận hành" width="300"> | <img src="assets/images/admin-preview/dashboard-mobile.png" alt="Dashboard admin trên viewport mobile" width="180"> |
+| Proxy | Cấu hình | Logs | Mobile |
+| --- | --- | --- | --- |
+| <img src="assets/images/admin-preview/proxy-desktop.png" alt="Màn hình quản lý proxy theo tài khoản" width="260"> | <img src="assets/images/admin-preview/settings-desktop.png" alt="Màn hình cấu hình Chatwoot, Zalo OA và webhook URL" width="260"> | <img src="assets/images/admin-preview/logs-desktop.png" alt="Màn hình nhật ký vận hành" width="260"> | <img src="assets/images/admin-preview/dashboard-mobile.png" alt="Dashboard admin trên viewport mobile" width="160"> |
 
 ## Kiến trúc
 
@@ -78,7 +80,8 @@ trên `http://localhost:4100/admin/` với dữ liệu preview và không chứa
 - `src/chatwoot` — client, Application API, webhook server, tạo inbox.
 - `src/handlers` — orchestration inbound/outbound, note lỗi, đồng bộ contact info.
 - `src/worker` và `src/store` — queue bền, repository (gồm proxy), migration.
-- `src/admin` — admin API, đăng nhập, settings, webhook info, log dashboard.
+- `src/admin` — admin API, đăng nhập, settings, webhook info, proxy CRUD, log dashboard.
+- `src/alerting` — gom tín hiệu trạng thái tài khoản/dead-letter và đẩy cảnh báo ra Telegram/webhook.
 - `src/media` — archive và link media token hóa.
 
 ## Yêu cầu
@@ -151,10 +154,15 @@ container.
 ```bash
 npm ci
 npm run build
+mkdir -p dist/store/migrations dist/admin/public
+cp src/store/migrations/*.sql dist/store/migrations/
+cp -r src/admin/public/. dist/admin/public/
 npm start
 ```
 
-Migration tự chạy khi khởi động. Bridge lắng nghe trên `$PORT`, mặc định là `4000`.
+`npm run build` chỉ biên dịch TypeScript; các lệnh `cp` đưa SQL migration và admin UI tĩnh vào
+`dist` giống Dockerfile. Migration tự chạy khi khởi động. Bridge lắng nghe trên `$PORT`, mặc định là
+`4000`.
 
 Chạy dev mode:
 
@@ -167,14 +175,15 @@ npm run dev
 1. Mở `PUBLIC_BASE_URL/admin/` hoặc `http://localhost:4000/admin/`.
 2. Tạo tài khoản admin lần đầu. Mật khẩu tối thiểu 8 ký tự.
 3. Vào phần Settings để kiểm tra `CHATWOOT_BASE_URL`, Chatwoot account id/token và cấu hình OA nếu dùng.
-4. (Tùy chọn) Vào tab **Proxy** để khai báo proxy nếu muốn định tuyến tài khoản cá nhân qua IP riêng (xem mục [Proxy và tự động kết nối lại](#proxy-và-tự-động-kết-nối-lại)).
-5. Tạo tài khoản bridge:
-   - Với Zalo cá nhân: thêm account, tạo hoặc gắn Chatwoot inbox, chọn proxy (nếu có), bấm đăng nhập và quét QR.
+4. (Tùy chọn) Trong phần Settings, bật **cảnh báo** Telegram và/hoặc webhook nếu muốn nhận thông báo vận hành (xem mục [Cảnh báo vận hành](#cảnh-báo-vận-hành)).
+5. (Tùy chọn) Vào tab **Proxy** để khai báo proxy nếu muốn định tuyến tài khoản cá nhân qua IP riêng (xem mục [Proxy và tự động kết nối lại](#proxy-và-tự-động-kết-nối-lại)).
+6. Tạo tài khoản bridge:
+   - Với Zalo cá nhân: thêm account, tạo hoặc gắn Chatwoot inbox, chọn proxy (nếu có), tùy chọn đặt Chatwoot account id riêng (bỏ trống để dùng account id mặc định), bấm đăng nhập và quét QR.
    - Với Zalo OA: thêm OA account, bấm kết nối OA và hoàn tất OAuth.
-6. Copy webhook URL trong admin dashboard:
+7. Copy webhook URL trong admin dashboard:
    - Chatwoot webhook: dùng cho inbox Chatwoot tương ứng.
    - Zalo OA webhook: dùng trong Zalo developer console nếu bật OA.
-7. Gửi thử một tin inbound và một tin outbound để kiểm tra mapping và chống echo.
+8. Gửi thử một tin inbound và một tin outbound để kiểm tra mapping và chống echo.
 
 ## Proxy và tự động kết nối lại
 
@@ -182,16 +191,35 @@ Hai tính năng này chỉ áp dụng cho **tài khoản Zalo cá nhân** (`zca-
 
 **Proxy theo từng tài khoản.** Trong tab **Proxy** của admin, bạn khai báo danh sách proxy (giao thức
 `http`, `https` hoặc `socks5`, kèm host, port và tùy chọn user/mật khẩu). Mật khẩu proxy được mã hóa
-khi lưu. Mỗi tài khoản cá nhân có thể gắn một proxy để toàn bộ lưu lượng (websocket và HTTP) của tài
-khoản đó đi qua IP riêng — hữu ích khi muốn tách IP cho mỗi tài khoản. Khi bạn đổi proxy của một tài
-khoản đang chạy, tài khoản hiển thị nhãn **"Cần áp dụng proxy"**; bấm **"Áp dụng proxy"** để bridge
-kết nối lại qua proxy mới. Xóa một proxy đang được dùng sẽ yêu cầu xác nhận và tự gỡ proxy khỏi các
-tài khoản liên quan.
+khi lưu và API không trả mật khẩu thô. Mỗi tài khoản cá nhân có thể gắn một proxy để toàn bộ lưu lượng
+websocket và HTTP của tài khoản đó đi qua IP riêng — hữu ích khi muốn tách IP cho mỗi tài khoản. Khi
+bạn đổi proxy của một tài khoản đang chạy, tài khoản hiển thị nhãn **"Cần áp dụng proxy"**; bấm **"Áp
+dụng proxy"** để bridge kết nối lại qua proxy mới. Xóa một proxy đang được dùng sẽ yêu cầu xác nhận và
+tự gỡ proxy khỏi các tài khoản liên quan.
 
 **Tự động kết nối lại.** Khi phiên `zca-js` của một tài khoản cá nhân bị rớt, supervisor sẽ tự tạo lại
 phiên với backoff lũy thừa (5s, 15s, 45s, 2 phút, tối đa 5 phút). Trong lúc này tài khoản ở trạng thái
 **"Đang kết nối lại…"**. Lỗi mạng hoặc lỗi proxy được coi là tạm thời và sẽ retry. Chỉ khi lỗi cho thấy
 phiên/đăng nhập hết hạn thật, tài khoản mới chuyển sang trạng thái cần **quét QR lại** thủ công.
+
+**Log vận hành.** Dashboard hiển thị cảnh báo/lỗi gần đây; operator có thể đánh dấu cảnh báo là đã xử
+lý để ẩn khỏi summary. Tab **Logs** vẫn cho phép lọc, copy hoặc export JSON để debug.
+
+## Cảnh báo vận hành
+
+Ngoài log hiển thị trong dashboard, bridge có thể chủ động đẩy cảnh báo ra ngoài qua **Telegram**
+và/hoặc **webhook**. Bật và cấu hình trong phần **Settings** của admin (không qua biến môi trường);
+bot token Telegram được mã hóa khi lưu giống các secret khác.
+
+Bridge gửi cảnh báo trong các trường hợp:
+
+- **Mất đăng nhập** — phiên một tài khoản cá nhân hết hạn thật và cần **quét QR lại**.
+- **Kẹt kết nối lại** — một tài khoản cá nhân ở trạng thái reconnecting lâu hơn ngưỡng
+  `alert_reconnecting_threshold_sec` (mặc định 300 giây).
+- **Job dead-letter** — một job thất bại vĩnh viễn và bị đưa vào dead-letter.
+
+Mỗi loại cảnh báo có cooldown `alert_cooldown_sec` (mặc định 600 giây) để tránh spam khi sự cố lặp
+lại. Webhook nhận payload JSON mô tả sự kiện; Telegram nhận tin nhắn dạng văn bản.
 
 ## Kiểm thử
 
@@ -203,7 +231,8 @@ Bộ test dùng Vitest. Nếu test liên quan `sharp` báo không load được 
 dependency native/optional đúng nền tảng rồi chạy test lại.
 
 Một số test repository cần `TEST_DATABASE_URL`; khi biến này không có, các test đó được skip có chủ ý.
-Xem [ROADMAP.vi.md](ROADMAP.vi.md) để biết trạng thái kiểm thử và lộ trình hiện tại.
+Kiểm tra local gần nhất trên code hiện tại: 70 test file pass, 7 test file skip có chủ ý; 426 test
+pass, 29 test skip. Xem [ROADMAP.vi.md](ROADMAP.vi.md) để biết lộ trình hiện tại.
 
 ## Cách Codex được sử dụng
 

@@ -1,6 +1,8 @@
 import { request } from "undici";
 import type { Attachment } from "./client.js";
 import { buildMultipart } from "./multipart.js";
+import { CHATWOOT_TIMEOUTS } from "./client.js";
+import { ChatwootHttpError } from "./errors.js";
 
 export class ChatwootAppClient {
   constructor(
@@ -19,11 +21,11 @@ export class ChatwootAppClient {
     const payload: Record<string, unknown> = { content, message_type: "outgoing", private: true };
     if (opts.inReplyTo != null) payload.content_attributes = { in_reply_to: opts.inReplyTo };
     const res = await request(url, {
-      method: "POST",
+      ...CHATWOOT_TIMEOUTS, method: "POST",
       headers: { "content-type": "application/json", api_access_token: this.accessToken as string },
       body: JSON.stringify(payload),
     });
-    if (res.statusCode >= 400) { res.body.dump(); throw new Error(`postPrivateNote failed: ${res.statusCode}`); }
+    if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("application", res.statusCode, `postPrivateNote failed: ${res.statusCode}`); }
     res.body.dump();
   }
 
@@ -62,10 +64,10 @@ export class ChatwootAppClient {
     }
     const url = `${this.baseUrl}/api/v1/accounts/${this.accountId}/conversations/${conversationId}/messages/${messageId}`;
     const res = await request(url, {
-      method: "DELETE",
+      ...CHATWOOT_TIMEOUTS, method: "DELETE",
       headers: { api_access_token: this.accessToken as string },
     });
-    if (res.statusCode >= 400) { res.body.dump(); throw new Error(`deleteMessage failed: ${res.statusCode}`); }
+    if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("application", res.statusCode, `deleteMessage failed: ${res.statusCode}`); }
     res.body.dump();
   }
 
@@ -88,22 +90,22 @@ export class ChatwootAppClient {
         attachments.map((a) => ({ name: "attachments[]", filename: a.filename, contentType: a.contentType, content: a.content })),
       );
       const res = await request(url, {
-        method: "POST",
+        ...CHATWOOT_TIMEOUTS, method: "POST",
         headers: { "content-type": contentType, "content-length": String(body.length), api_access_token: token },
         body,
       });
-      if (res.statusCode >= 400) { res.body.dump(); throw new Error(`postMessage(attachment) failed: ${res.statusCode}`); }
+      if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("application", res.statusCode, `postMessage(attachment) failed: ${res.statusCode}`); }
       return (await res.body.json()) as { id: number };
     }
 
     const payload: Record<string, unknown> = { content, message_type: messageType, private: false };
     if (inReplyTo != null) payload.content_attributes = { in_reply_to: inReplyTo };
     const res = await request(url, {
-      method: "POST",
+      ...CHATWOOT_TIMEOUTS, method: "POST",
       headers: { "content-type": "application/json", api_access_token: token },
       body: JSON.stringify(payload),
     });
-    if (res.statusCode >= 400) { res.body.dump(); throw new Error(`postMessage failed: ${res.statusCode}`); }
+    if (res.statusCode >= 400) { res.body.dump(); throw new ChatwootHttpError("application", res.statusCode, `postMessage failed: ${res.statusCode}`); }
     return (await res.body.json()) as { id: number };
   }
 }
